@@ -2,8 +2,8 @@
 
 Zero-dependency health monitoring for a fleet of [Model Context Protocol](https://modelcontextprotocol.io)
 servers — real MCP handshakes, credential canaries, secret-drift detection,
-Prometheus metrics, and Telegram alerts. Pure Python stdlib; nothing to
-`pip install`.
+Prometheus metrics, and Telegram/webhook alerts. Pure Python stdlib; nothing
+to `pip install`.
 
 ## Why
 
@@ -28,7 +28,13 @@ still be useless to your agents:
 | **Secret staleness** (`staleness.py`) | Compares salted SHA-256 *fingerprints* of canonical on-disk secrets vs the env the running container actually holds (`docker inspect`) | Rotated-but-not-recreated containers, before the old key dies | cron / systemd timer |
 
 Alerting is transition-only (N consecutive failures → one DOWN alert, one
-recovery alert) so a flapping server doesn't melt your phone.
+recovery alert) so a flapping server doesn't melt your phone. Targets are
+probed **concurrently** on a bounded worker pool (`PROBE_POOL_SIZE`, default
+8): a round costs roughly `ceil(targets / pool) ×` the worst single target
+instead of the sum over the whole fleet, and one slow server can't starve
+the others of their poll interval. Results are applied in a single
+deterministic pass in config order, so metrics and alert transitions are
+unaffected by which target answered first.
 
 ## Quickstart
 
@@ -104,9 +110,11 @@ Environment variables (all optional):
 | `PROBE_TIMEOUT_S` | `5` | per-request timeout |
 | `PROBE_FAIL_THRESHOLD` | `3` | consecutive failures before DOWN + alert |
 | `PROBE_FUNC_INTERVAL_S` | `1800` | canary round interval |
+| `PROBE_POOL_SIZE` | `8` | worker threads per probe/canary round (min 1); round wall time ≈ `ceil(targets / pool) ×` worst target |
 | `METRICS_PORT` | `9814` | Prometheus exporter port |
 | `PROBE_SPOOL_DIR` | `/run/mcp-fleet-probe-restart` | restart-request spool directory |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | unset | enable Telegram alerts; unset = alerts logged only |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | unset | enable Telegram alerts |
+| `ALERT_WEBHOOK_URL` | unset | enable generic webhook alerts (JSON POST, see below); no sink configured = alerts logged only |
 | `PROBE_BEARER_<NAME>` | unset | static bearer sent to server `<NAME>` (uppercased) for its canary call |
 
 A server that answers the handshake with **401/403 is classified UP**: the
@@ -133,6 +141,18 @@ Telegram:
 > 🔑 **MCP AUTH**: `weather` is reachable but its canary `get_forecast`
 > failed — oauth refresh failed. Likely an expired/revoked upstream
 > credential — needs re-auth.
+
+Webhook (`ALERT_WEBHOOK_URL`) — the same messages as JSON POSTs, for ntfy,
+a Slack/Discord shim, or anything home-grown. Both sinks fire from the same
+transition state machine, so dedup behavior is identical; delivery failures
+are logged, never fatal:
+
+```json
+{"source": "mcp-fleet-probe", "text": "🚨 *MCP DOWN*: `tickets` (URLError) — no container mapping, needs manual fix.", "ts": 1753970000}
+```
+
+(`staleness.py` uses the same variable with `"source": "mcp-fleet-probe/staleness"` —
+fingerprints only, never raw secrets.)
 
 Prometheus (`:9814/metrics`):
 
@@ -208,8 +228,10 @@ volume from the compose file.
   `time() - mcp_probe_last_success_timestamp_seconds > 600`.
 - **cron / systemd**: `staleness.py` is designed for a timer; non-zero exit =
   drift.
-- **Telegram**: built-in, transition-only. Other channels: watch the log, or
-  scrape the metrics — a generic webhook is on the roadmap.
+- **Telegram**: built-in, transition-only.
+- **Generic webhook**: built-in (`ALERT_WEBHOOK_URL`), same transition-only
+  semantics — point it at [ntfy](https://ntfy.sh), a Slack/Discord relay, or
+  your own receiver.
 
 ## Development
 
@@ -236,13 +258,16 @@ instead of silently passing.
 
 - Streamable HTTP only — **stdio MCP servers are not supported**; this is a
   fleet tool for long-running HTTP MCP services.
-- Probing is sequential; with many targets and a high timeout a poll round
-  can exceed the interval. Keep `PROBE_TIMEOUT_S` low. (Response reads are
-  hard-bounded — a server that holds an SSE stream open with keepalives
-  delays its own probe by at most ~2× the timeout and 1 MiB, never hangs
-  the loop.)
-- Telegram is currently the only push-alert channel.
-- The canary AUTH/ERROR distinction is keyword-based and heuristic.
+- A probe round is bounded, not instant: with `N` targets and pool size `P`
+  it takes up to `ceil(N / P) ×` the worst single-target budget. If rounds
+  still overrun your interval, raise `PROBE_POOL_SIZE` or lower
+  `PROBE_TIMEOUT_S`. (Response reads are hard-bounded — a server that holds
+  an SSE stream open with keepalives delays its own probe by at most ~2× the
+  timeout and 1 MiB, never hangs the loop.)
+- The canary AUTH/ERROR distinction is heuristic beyond HTTP status codes:
+  a 401/403 on the `tools/call` is classified AUTH definitively, but errors
+  returned in-band (JSON-RPC errors, `isError` content) carry no status, so
+  those fall back to keyword matching on the error text.
 - `staleness.py` requires the Docker CLI and readable secret files on the
   host that runs it; file-based sources only.
 - No history/dashboard — pair with Prometheus for that. For one-shot

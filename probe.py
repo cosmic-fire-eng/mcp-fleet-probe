@@ -5,16 +5,21 @@ Every PROBE_INTERVAL_S (default 60s) the probe POSTs a real MCP `initialize`
 JSON-RPC handshake to each configured server's /mcp endpoint — the same call
 an MCP client makes — then follows up with `notifications/initialized` +
 `tools/list` on the returned session to capture per-server tool counts, and
-classifies each server UP or DOWN. State-machine alerting: after
+classifies each server UP or DOWN. Targets are probed CONCURRENTLY on a
+bounded worker pool (PROBE_POOL_SIZE, default 8), so one slow or timing-out
+server delays the round by its own budget, not the whole fleet's; results are
+then applied in a single deterministic pass in config order, so metrics and
+alerts are unaffected by completion order. State-machine alerting: after
 PROBE_FAIL_THRESHOLD consecutive failures a server transitions to DOWN and
-fires a Telegram alert; a matching alert fires on recovery. Transition-only
-alerting prevents alert fatigue from transient blips.
+fires an alert (Telegram and/or a generic webhook); a matching alert fires on
+recovery. Transition-only alerting prevents alert fatigue from transient
+blips.
 
 On a slower cadence (PROBE_FUNC_INTERVAL_S, default 30 min) it runs functional
 canaries: one read-only `tools/call` per credentialed server that actually
 exercises the upstream API, so a server that is *reachable* but whose backend
 credential is broken/expired is caught. Failures are classified AUTH vs ERROR
-by keyword.
+— by HTTP status where one exists (401/403), by keyword otherwise.
 
 A Prometheus exporter serves `:9814/metrics` (see README for the metric set).
 
@@ -34,6 +39,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,6 +50,9 @@ POLL_INTERVAL_S = int(os.environ.get("PROBE_INTERVAL_S", "60"))
 TIMEOUT_S = float(os.environ.get("PROBE_TIMEOUT_S", "5"))
 FAIL_THRESHOLD = int(os.environ.get("PROBE_FAIL_THRESHOLD", "3"))
 FUNC_INTERVAL_S = int(os.environ.get("PROBE_FUNC_INTERVAL_S", "1800"))
+# Worker pool for a probe round. Round wall time is ~ceil(targets / pool) x
+# the worst single-target budget instead of the sum over all targets.
+POOL_SIZE = max(1, int(os.environ.get("PROBE_POOL_SIZE", "8")))
 CONFIG_FILE = os.environ.get("PROBE_TARGETS_FILE", "targets.json")
 # Restart-request spool: when a server with a "containers" mapping goes DOWN,
 # a <container>.req file is written here. The probe never restarts anything
@@ -191,8 +200,9 @@ def _read_bounded(resp, budget_s: float, max_bytes: int = _MAX_BODY_BYTES) -> by
     A Streamable-HTTP server may answer over an SSE stream that it holds open
     with keepalives — spec-legal. A plain ``resp.read()`` then blocks until an
     EOF that never comes, because each keepalive resets the socket timeout;
-    since probing is sequential, ONE such server would stall monitoring for
-    the whole fleet. So: read in small chunks against a monotonic deadline,
+    probing runs on a bounded worker pool, so a handful of such servers would
+    wedge every worker and stall monitoring for the whole fleet. So: read in
+    small chunks against a monotonic deadline,
     and return early as soon as the buffer already parses as a complete
     JSON-RPC message. On deadline (or the size cap) return whatever arrived —
     the caller treats an unparseable body as "no data", never as a hang.
@@ -283,7 +293,12 @@ def func_check(url: str, name: str, tool: str, args: dict) -> tuple[bool, str, s
     """Call a read-only canary tool. Return (ok, kind, detail) — kind in
     OK / AUTH / ERROR / UNREACHABLE. Detects errors returned as JSON-RPC
     errors, isError results, OR plain error text in the content (how most
-    MCPs surface upstream failures, e.g. an OAuth-refresh error string)."""
+    MCPs surface upstream failures, e.g. an OAuth-refresh error string).
+
+    AUTH classification, strongest signal first: an HTTP 401/403 on the call
+    itself is definitively auth-shaped (no guessing); for errors delivered
+    in-band (JSON-RPC error / isError content) there is no reliable status,
+    so the _AUTH_KW keyword heuristic is the documented fallback."""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": tool, "arguments": args}}).encode()
     headers = {"Content-Type": "application/json",
@@ -300,6 +315,12 @@ def func_check(url: str, name: str, tool: str, args: dict) -> tuple[bool, str, s
             # both are spec-legal; parse either. Bounded read: a stream held
             # open with keepalives must not hang the canary pass.
             res = _parse_rpc_body(_read_bounded(r, 15))
+    except urllib.error.HTTPError as e:
+        # The server RESPONDED — that is not "unreachable", and the HTTP
+        # status is a stronger auth signal than any keyword: 401/403 means
+        # the call was rejected at the auth layer (expired/missing bearer).
+        return (False, "AUTH" if e.code in (401, 403) else "ERROR",
+                f"http {e.code}")
     except Exception as e:
         return (False, "UNREACHABLE", type(e).__name__)
     if not res:
@@ -318,6 +339,65 @@ def func_check(url: str, name: str, tool: str, args: dict) -> tuple[bool, str, s
     if result.get("isError") or '"error"' in txt:
         return (False, "AUTH" if any(k in low for k in _AUTH_KW) else "ERROR", txt[:140])
     return (True, "OK", txt[:60])
+
+
+# ---------------------------------------------------------------------------
+# Concurrent rounds
+# ---------------------------------------------------------------------------
+#
+# Probing used to be sequential, so round wall time was the SUM of every
+# target's budget — a large fleet x a high timeout could overrun the poll
+# interval. A round now fans out over a bounded ThreadPoolExecutor and is
+# ~ceil(N / pool) x the worst single target instead. Two invariants:
+#
+#   * Results come back in CONFIG ORDER (executor.map preserves input order)
+#     no matter what order targets finish in — metrics and logs stay
+#     deterministic.
+#   * Workers only PROBE. All state (fail counters, down flags, alert
+#     dedup, _SERVER_STATE) is applied afterwards by the caller in a single
+#     serial pass, so concurrency can never reorder transitions or race the
+#     state machine.
+#
+# Pool shutdown waits for stragglers, which is safe because probe_one /
+# func_check are themselves hard-bounded (per-request timeouts + the bounded
+# body read) — no worker can hang a round, only spend its own budget.
+
+def _run_bounded_pool(items: list, fn, pool_size: int) -> list:
+    """Run fn over items on a pool of at most pool_size workers; return the
+    results in input order regardless of completion order."""
+    workers = max(1, min(pool_size, len(items)))
+    if workers == 1:  # nothing to overlap — skip the executor entirely
+        return [fn(it) for it in items]
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="probe") as ex:
+        return list(ex.map(fn, items))
+
+
+def probe_round(targets: dict[str, str], timeout: float | None = None,
+                pool_size: int | None = None) -> list[tuple[str, tuple]]:
+    """Probe every target concurrently. Returns [(name, probe_one result)]
+    in config (insertion) order."""
+    names = list(targets)
+    results = _run_bounded_pool(
+        names, lambda n: probe_one(targets[n], timeout=timeout),
+        POOL_SIZE if pool_size is None else pool_size)
+    return list(zip(names, results))
+
+
+def canary_round(canaries: dict[str, tuple[str, str, dict]],
+                 targets: dict[str, str],
+                 pool_size: int | None = None) -> list[tuple[str, tuple]]:
+    """Run every functional canary concurrently. Returns
+    [(label, func_check outcome)] in config order."""
+    labels = list(canaries)
+
+    def one(label: str) -> tuple:
+        server, tool, args = canaries[label]
+        return func_check(targets[server], server, tool, args)
+
+    results = _run_bounded_pool(
+        labels, one, POOL_SIZE if pool_size is None else pool_size)
+    return list(zip(labels, results))
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +486,45 @@ def start_metrics_server(port: int | None = None) -> ThreadingHTTPServer:
 # ---------------------------------------------------------------------------
 # Alerting
 # ---------------------------------------------------------------------------
+# Two push sinks, same messages: Telegram (TELEGRAM_BOT_TOKEN + CHAT_ID) and
+# a generic webhook (ALERT_WEBHOOK_URL — a JSON POST, for ntfy/Slack-shim/
+# home-grown receivers). WHETHER an alert fires is decided entirely by the
+# transition state machines (reachability_tick / canary_tick) BEFORE the
+# sink layer is invoked, so every sink shares identical dedup semantics.
+
+WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+
+
+def webhook_alert(text: str, url: str | None = None) -> None:
+    """POST the alert as JSON to the configured webhook:
+    {"source": "mcp-fleet-probe", "text": ..., "ts": <unix seconds>}.
+    Delivery failure is logged, never raised — alerting must not take the
+    probe loop down."""
+    url = WEBHOOK_URL if url is None else url
+    if not url:
+        return
+    payload = {"source": "mcp-fleet-probe", "text": text, "ts": int(time.time())}
+    try:
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10)
+    except Exception as e:
+        log.error("webhook alert failed (%s): %s", type(e).__name__, e)
+
+
+def send_alert(text: str) -> None:
+    """Fan one alert out to every configured sink (the default `alert=`
+    for the tick functions). No sink configured => log-only, loudly."""
+    tg = bool(TG_BOT_TOKEN and TG_CHAT_ID)
+    if not tg and not WEBHOOK_URL:
+        log.warning("[alert suppressed — no alert sink configured] %s", text)
+        return
+    if tg:
+        tg_alert(text)
+    if WEBHOOK_URL:
+        webhook_alert(text)
+
 
 def tg_alert(text: str) -> None:
     if not (TG_BOT_TOKEN and TG_CHAT_ID):
@@ -433,7 +552,7 @@ def tg_alert(text: str) -> None:
 
 def reachability_tick(name: str, result: tuple, fails: dict, down: dict,
                       containers: dict, spool_dir: str = SPOOL_DIR,
-                      alert=tg_alert, threshold: int = FAIL_THRESHOLD) -> list[str]:
+                      alert=send_alert, threshold: int = FAIL_THRESHOLD) -> list[str]:
     """Process one probe result: update metrics + fail counters, emit
     transition alerts, and spool a restart request when a containerised
     server crosses the DOWN threshold. Returns the alerts emitted."""
@@ -493,7 +612,7 @@ def reachability_tick(name: str, result: tuple, fails: dict, down: dict,
 
 
 def canary_tick(cname: str, tool: str, outcome: tuple, func_down: dict,
-                alert=tg_alert) -> list[str]:
+                alert=send_alert) -> list[str]:
     """Process one canary outcome: update metrics, emit transition alerts.
     Returns the alerts emitted."""
     ok, kind, detail = outcome
@@ -540,9 +659,11 @@ def main() -> None:
         log.error("%s", e)
         raise SystemExit(2)
     log.info("mcp-fleet-probe starting — %d targets, %d canaries, poll=%ds, "
-             "threshold=%d, telegram=%s", len(cfg.targets), len(cfg.canaries),
-             POLL_INTERVAL_S, FAIL_THRESHOLD,
-             "on" if (TG_BOT_TOKEN and TG_CHAT_ID) else "OFF")
+             "pool=%d, threshold=%d, telegram=%s, webhook=%s",
+             len(cfg.targets), len(cfg.canaries),
+             POLL_INTERVAL_S, POOL_SIZE, FAIL_THRESHOLD,
+             "on" if (TG_BOT_TOKEN and TG_CHAT_ID) else "OFF",
+             "on" if WEBHOOK_URL else "OFF")
     # per-server: consecutive fails, and current alerted-DOWN state
     fails = {n: 0 for n in cfg.targets}
     down = {n: False for n in cfg.targets}
@@ -550,16 +671,17 @@ def main() -> None:
     last_func = 0.0
     start_metrics_server()
     while True:
-        for name, url in cfg.targets.items():
-            result = probe_one(url)
+        # Fan the probes out concurrently, then apply ALL state/alert logic
+        # serially in config order — deterministic regardless of which
+        # target answered first.
+        for name, result in probe_round(cfg.targets):
             reachability_tick(name, result, fails, down, cfg.containers)
 
         # functional canary round (slower cadence; runs on the first loop)
         if time.monotonic() - last_func >= FUNC_INTERVAL_S:
             last_func = time.monotonic()
-            for cname, (server, tool, args) in cfg.canaries.items():
-                outcome = func_check(cfg.targets[server], server, tool, args)
-                canary_tick(cname, tool, outcome, func_down)
+            for cname, outcome in canary_round(cfg.canaries, cfg.targets):
+                canary_tick(cname, cfg.canaries[cname][1], outcome, func_down)
         time.sleep(POLL_INTERVAL_S)
 
 

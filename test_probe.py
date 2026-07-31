@@ -418,6 +418,201 @@ class TestFuncCheck(_ServerMixin):
         _rpc, headers = srv.requests[0]
         self.assertNotIn("Authorization", headers)
 
+    def test_http_401_is_auth_by_status(self):
+        """HTTP status beats keyword sniffing: a 401 on tools/call is
+        auth-shaped even though no auth keyword appears anywhere."""
+        def reply(_rpc, _h):
+            return (401, "text/plain", b"nope")
+        _srv, url = self.serve(reply)
+        ok, kind, detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "AUTH")
+        self.assertEqual(detail, "http 401")
+
+    def test_http_403_is_auth_by_status(self):
+        def reply(_rpc, _h):
+            return (403, "text/plain", b"forbidden")
+        _srv, url = self.serve(reply)
+        ok, kind, detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "AUTH")
+        self.assertEqual(detail, "http 403")
+
+    def test_http_500_is_error_not_unreachable(self):
+        """A 5xx means the server answered — that is a server error, not
+        unreachability (previously misclassified UNREACHABLE)."""
+        def reply(_rpc, _h):
+            return (500, "text/plain", b"boom")
+        _srv, url = self.serve(reply)
+        ok, kind, detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "ERROR")
+        self.assertEqual(detail, "http 500")
+
+
+# ---------------------------------------------------------------------------
+# Concurrent probe rounds (probe_round / canary_round)
+# ---------------------------------------------------------------------------
+
+def _stall_reply(delay_s):
+    """Server that sleeps past the client's timeout before answering —
+    from the probe's side this target simply times out (DOWN)."""
+    def reply(_rpc, _handler):
+        time.sleep(delay_s)
+        return _json_rpc({})
+    return reply
+
+
+def _delayed_healthy_server(delay_s, tool_count=1):
+    """Healthy MCP server whose initialize reply is delayed by delay_s
+    (still within the probe timeout); follow-up RPCs answer immediately."""
+    def reply(rpc, _handler):
+        method = rpc.get("method")
+        if method == "initialize":
+            time.sleep(delay_s)
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        elif method == "notifications/initialized":
+            return (202, "application/json", b"")
+        elif method == "tools/list":
+            result = {"tools": [{"name": f"t{i}"} for i in range(tool_count)]}
+        else:
+            result = {}
+        return (200, "application/json",
+                json.dumps({"jsonrpc": "2.0", "id": rpc.get("id"),
+                            "result": result}).encode())
+    return _serve(reply)
+
+
+def _tracking_server(delay_s=0.3):
+    """Threaded server that records the PEAK number of concurrently in-flight
+    requests. Answers 503 so probe_one stops after a single RPC per target.
+    Returns (server, url, state) with state["peak"] maintained under a lock."""
+    lock = threading.Lock()
+    state = {"cur": 0, "peak": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            with lock:
+                state["cur"] += 1
+                state["peak"] = max(state["peak"], state["cur"])
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(length)
+                time.sleep(delay_s)  # force overlap so the peak is meaningful
+                body = b"busy"
+                self.send_response(503)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                with lock:
+                    state["cur"] -= 1
+
+        def log_message(self, *_):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/mcp", state
+
+
+class TestConcurrentProbeRound(_ServerMixin):
+    def test_slow_target_does_not_delay_the_round(self):
+        """The core of the concurrency fix: with sequential probing a round's
+        wall time was the SUM of per-target budgets, so these four targets
+        (three stalling into their 1s timeout, one fast) would cost >= 3s.
+        Concurrently the round must take ~one timeout budget (the max)."""
+        targets = {}
+        for i in range(3):
+            _srv, url = self.serve(_stall_reply(2.0))
+            targets[f"slow{i}"] = url
+        fsrv, furl = _healthy_server(tool_count=2)
+        self._servers.append(fsrv)
+        targets["fast"] = furl
+        t0 = time.monotonic()
+        out = P.probe_round(targets, timeout=1.0, pool_size=4)
+        elapsed = time.monotonic() - t0
+        # Serial floor is 3 x 1.0s of timeouts; concurrent is ~max, i.e. one
+        # 1.0s budget + overhead. 2.5s cleanly separates the two behaviors.
+        self.assertLess(elapsed, 2.5)
+        statuses = dict((n, r[0]) for n, r in out)
+        self.assertEqual(statuses, {"slow0": "DOWN", "slow1": "DOWN",
+                                    "slow2": "DOWN", "fast": "UP"})
+
+    def test_pool_is_bounded(self):
+        """8 targets against a peak-concurrency-tracking server with
+        pool_size=3: the server must never observe more than 3 in-flight
+        requests (and must observe overlap, proving real concurrency)."""
+        srv, url, state = _tracking_server(delay_s=0.3)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        targets = {f"t{i}": url for i in range(8)}
+        out = P.probe_round(targets, timeout=5.0, pool_size=3)
+        self.assertEqual(len(out), 8)
+        self.assertLessEqual(state["peak"], 3)
+        self.assertGreaterEqual(state["peak"], 2)
+
+    def test_results_in_config_order_despite_completion_order(self):
+        """The first-listed target completes LAST; results must still come
+        back in config order — not completion order, not alphabetical."""
+        ssrv, surl = _delayed_healthy_server(0.7)
+        fsrv, furl = _healthy_server(tool_count=1)
+        self._servers += [ssrv, fsrv]
+        targets = {"zeta-slow": surl, "alpha-fast": furl}
+        out = P.probe_round(targets, timeout=5.0, pool_size=2)
+        self.assertEqual([n for n, _ in out], ["zeta-slow", "alpha-fast"])
+        self.assertTrue(all(r[0] == "UP" for _, r in out))
+
+    def test_metrics_ordering_deterministic_under_concurrency(self):
+        """Two rounds whose targets complete in opposite orders must render
+        the /metrics server lines in the identical stable order."""
+        def run_round(delays):
+            with P._METRICS_LOCK:
+                P._SERVER_STATE.clear()
+            targets = {}
+            for name, d in delays:
+                srv, url = _delayed_healthy_server(d)
+                self._servers.append(srv)
+                targets[name] = url
+            fails = {n: 0 for n in targets}
+            down = {n: False for n in targets}
+            for name, result in P.probe_round(targets, timeout=5.0,
+                                              pool_size=4):
+                P.reachability_tick(name, result, fails, down, {},
+                                    alert=lambda _m: None, threshold=3)
+            rendered = P._render_metrics()
+            return [ln.split('server="')[1].split('"')[0]
+                    for ln in rendered.splitlines()
+                    if ln.startswith("mcp_probe_up{")]
+
+        order1 = run_round([("bravo", 0.5), ("alpha", 0.0), ("charlie", 0.25)])
+        order2 = run_round([("bravo", 0.0), ("alpha", 0.5), ("charlie", 0.0)])
+        self.assertEqual(order1, order2)
+        self.assertEqual(order1, ["alpha", "bravo", "charlie"])
+
+    def test_pool_size_one_is_serial_but_correct(self):
+        srv, url = _healthy_server(tool_count=2)
+        self._servers.append(srv)
+        out = P.probe_round({"a": url, "b": url}, timeout=5.0, pool_size=1)
+        self.assertEqual([n for n, _ in out], ["a", "b"])
+        self.assertTrue(all(r[0] == "UP" for _, r in out))
+
+    def test_canary_round_config_order_and_results(self):
+        _oksrv, okurl = self.serve(
+            lambda _rpc, _h: _json_rpc(_canary_result("fine")))
+
+        def slow_ok(_rpc, _h):
+            time.sleep(0.4)
+            return _json_rpc(_canary_result("slow but fine"))
+        _ssrv, slowurl = self.serve(slow_ok)
+        targets = {"slowsrv": slowurl, "oksrv": okurl}
+        canaries = {"z-slow": ("slowsrv", "toolA", {}),
+                    "a-fast": ("oksrv", "toolB", {})}
+        out = P.canary_round(canaries, targets, pool_size=2)
+        self.assertEqual([c for c, _ in out], ["z-slow", "a-fast"])
+        self.assertTrue(all(o[0] for _, o in out))
+
 
 # ---------------------------------------------------------------------------
 # load_config
@@ -715,6 +910,76 @@ class TestMetricsServer(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/other", timeout=3)
         self.assertEqual(ctx.exception.code, 404)
+
+
+# ---------------------------------------------------------------------------
+# Webhook alert sink — a real loopback receiver, shared transition dedup
+# ---------------------------------------------------------------------------
+
+def _ok_json(_rpc, _h):
+    return (200, "application/json", b"{}")
+
+
+class TestWebhookAlert(_ServerMixin):
+    def _patch_sinks(self, webhook_url):
+        """Point the webhook at `webhook_url` and disable Telegram for the
+        duration of the test (restored afterwards)."""
+        saved = (P.WEBHOOK_URL, P.TG_BOT_TOKEN, P.TG_CHAT_ID)
+
+        def restore():
+            P.WEBHOOK_URL, P.TG_BOT_TOKEN, P.TG_CHAT_ID = saved
+        self.addCleanup(restore)
+        P.WEBHOOK_URL = webhook_url
+        P.TG_BOT_TOKEN = P.TG_CHAT_ID = ""
+
+    def test_webhook_posts_json_payload(self):
+        srv, url = self.serve(_ok_json)
+        P.webhook_alert("🚨 test alert", url=url)
+        (payload, headers), = srv.requests
+        self.assertEqual(payload["source"], "mcp-fleet-probe")
+        self.assertEqual(payload["text"], "🚨 test alert")
+        self.assertIsInstance(payload["ts"], int)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+
+    def test_webhook_delivery_failure_is_swallowed(self):
+        # Alerting must never take the probe loop down.
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        P.webhook_alert("x", url=f"http://127.0.0.1:{port}/hook")  # no raise
+
+    def test_send_alert_uses_configured_webhook(self):
+        srv, url = self.serve(_ok_json)
+        self._patch_sinks(url)
+        P.send_alert("hello")
+        self.assertEqual(len(srv.requests), 1)
+        self.assertEqual(srv.requests[0][0]["text"], "hello")
+
+    def test_no_sink_configured_logs_suppressed(self):
+        self._patch_sinks("")
+        with self.assertLogs(P.log, level="WARNING") as cm:
+            P.send_alert("nobody home")
+        self.assertTrue(any("suppressed" in m for m in cm.output))
+
+    def test_webhook_shares_transition_dedup(self):
+        """The webhook goes through the SAME transition state machine as
+        Telegram: five consecutive DOWN results (threshold 3) produce exactly
+        ONE webhook POST, and the recovery exactly one more."""
+        srv, url = self.serve(_ok_json)
+        self._patch_sinks(url)
+        with P._METRICS_LOCK:
+            P._SERVER_STATE.clear()
+        fails = {"weather": 0}
+        down = {"weather": False}
+        for _ in range(5):
+            P.reachability_tick("weather", DOWN_RESULT, fails, down, {},
+                                threshold=3)
+        self.assertEqual(len(srv.requests), 1)
+        P.reachability_tick("weather", UP_RESULT, fails, down, {}, threshold=3)
+        self.assertEqual(len(srv.requests), 2)
+        self.assertIn("MCP DOWN", srv.requests[0][0]["text"])
+        self.assertIn("recovered", srv.requests[1][0]["text"])
 
 
 if __name__ == "__main__":
