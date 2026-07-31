@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("mcp-fleet-probe")
@@ -370,11 +370,17 @@ class _MetricsHandler(BaseHTTPRequestHandler):
         pass
 
 
-def start_metrics_server() -> None:
-    srv = HTTPServer(("0.0.0.0", METRICS_PORT), _MetricsHandler)
+def start_metrics_server(port: int | None = None) -> ThreadingHTTPServer:
+    # Threading: one stalled/slow scraper (or a stray connection that never
+    # sends a request line) must not block every other scrape — a plain
+    # single-threaded HTTPServer serializes on exactly that.
+    srv = ThreadingHTTPServer(("0.0.0.0", METRICS_PORT if port is None else port),
+                              _MetricsHandler)
+    srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True,
                      name="metrics").start()
-    log.info("metrics exporter listening on :%d/metrics", METRICS_PORT)
+    log.info("metrics exporter listening on :%d/metrics", srv.server_address[1])
+    return srv
 
 
 # ---------------------------------------------------------------------------

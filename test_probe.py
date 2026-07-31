@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 
 import probe as P
 
@@ -617,6 +619,42 @@ class TestRenderMetrics(unittest.TestCase):
         P._SERVER_STATE['we"ird\\name'] = {"up": 1, "fails": 0}
         out = P._render_metrics()
         self.assertIn('mcp_probe_up{server="we\\"ird\\\\name"} 1', out)
+
+
+class TestMetricsServer(unittest.TestCase):
+    def setUp(self):
+        P._SERVER_STATE.clear()
+        P._CANARY_STATE.clear()
+
+    def test_slow_scraper_does_not_block_others(self):
+        """Regression for the single-threaded exporter: a connection that
+        never sends its request line (slowloris-style, or just a wedged
+        scraper) used to occupy the sole handler thread, so every later
+        scrape timed out. With ThreadingHTTPServer other scrapes proceed."""
+        P._SERVER_STATE["weather"] = {"up": 1, "fails": 0}
+        srv = P.start_metrics_server(port=0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(stalled.close)   # opens, then sends nothing
+        time.sleep(0.1)                  # let the server accept it
+
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/metrics", timeout=3) as r:
+            body = r.read().decode()
+        self.assertEqual(r.status, 200)
+        self.assertIn('mcp_probe_up{server="weather"} 1', body)
+
+    def test_non_metrics_path_404(self):
+        srv = P.start_metrics_server(port=0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/other", timeout=3)
+        self.assertEqual(ctx.exception.code, 404)
 
 
 if __name__ == "__main__":
