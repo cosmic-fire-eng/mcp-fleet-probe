@@ -1,0 +1,15 @@
+{
+  "targets": {
+    "weather": "http://weather-mcp:8080/mcp",
+    "tickets": "http://tickets-mcp:3000/mcp",
+    "wiki": "https://wiki.internal.example/mcp"
+  },
+  "canaries": {
+    "weather": ["weather", "get_forecast", {"city": "Oslo"}],
+    "tickets[bot-a]": ["tickets", "list_issues", {"limit": 1}]
+  },
+  "containers": {
+    "weather": "weather-mcp",
+    "tickets": "tickets-mcp"
+  }
+}

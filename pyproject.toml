@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-fleet-probe"
+version = "0.1.0"
+description = "Zero-dependency health monitor for fleets of MCP servers — real handshakes, credential canaries, secret-drift detection, Prometheus metrics, Telegram alerts."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Rommy" }]
+requires-python = ">=3.10"
+keywords = [
+  "mcp", "model-context-protocol", "monitoring", "health-check",
+  "observability", "prometheus", "self-hosted", "alerting", "secret-rotation",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: No Input/Output (Daemon)",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/cosmic-fire-eng/mcp-fleet-probe"
+Issues = "https://github.com/cosmic-fire-eng/mcp-fleet-probe/issues"
+
+[project.scripts]
+mcp-fleet-probe = "probe:main"
+mcp-secret-staleness = "staleness:main"
+
+[tool.setuptools]
+py-modules = ["probe", "staleness"]

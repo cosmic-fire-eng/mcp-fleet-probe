@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Unit tests for probe.py. Stdlib unittest only — canned MCP servers are
+spun up on 127.0.0.1 ephemeral ports with http.server, so the real urllib
+code path (including SSE vs plain-JSON parsing, HTTP errors, and timeouts)
+is exercised without any network access beyond loopback."""
+import http.server
+import json
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+
+import probe as P
+
+
+# ---------------------------------------------------------------------------
+# Canned MCP server helpers
+# ---------------------------------------------------------------------------
+
+def _serve(reply_fn):
+    """Start a loopback HTTP server. reply_fn(rpc_dict, handler) must return
+    (status_code, content_type, body_bytes) or None if it handled the
+    response itself. Returns (server, url). server.requests collects
+    (rpc_dict, headers_dict) per request."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+            try:
+                rpc = json.loads(raw)
+            except ValueError:
+                rpc = {}
+            self.server.requests.append((rpc, dict(self.headers)))
+            out = reply_fn(rpc, self)
+            if out is None:
+                return
+            code, ctype, body = out
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            if code == 200 and rpc.get("method") == "initialize":
+                self.send_header("Mcp-Session-Id", "sess-1")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass  # client gave up (timeout test) — irrelevant to the server
+
+        def handle(self):
+            try:
+                super().handle()
+            except BrokenPipeError:
+                pass
+
+        def log_message(self, *_):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    srv.requests = []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+
+
+def _json_rpc(result) -> tuple:
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
+    return (200, "application/json", body)
+
+
+def _sse_rpc(payload: dict) -> tuple:
+    body = (b"event: message\ndata: " + json.dumps(payload).encode() + b"\n\n")
+    return (200, "text/event-stream", body)
+
+
+def _healthy_server(tool_count=3, sse=False):
+    """A well-behaved MCP server: initialize, notifications, tools/list."""
+    tools = [{"name": f"tool_{i}"} for i in range(tool_count)]
+
+    def reply(rpc, _handler):
+        method = rpc.get("method")
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        elif method == "notifications/initialized":
+            return (202, "application/json", b"")
+        elif method == "tools/list":
+            result = {"tools": tools}
+        else:
+            result = {}
+        payload = {"jsonrpc": "2.0", "id": rpc.get("id"), "result": result}
+        if sse:
+            return _sse_rpc(payload)
+        return (200, "application/json", json.dumps(payload).encode())
+
+    return _serve(reply)
+
+
+class _ServerMixin(unittest.TestCase):
+    def setUp(self):
+        self._servers = []
+
+    def tearDown(self):
+        for srv in self._servers:
+            srv.shutdown()
+            srv.server_close()
+
+    def serve(self, reply_fn):
+        srv, url = _serve(reply_fn)
+        self._servers.append(srv)
+        return srv, url
+
+
+# ---------------------------------------------------------------------------
+# _parse_rpc_body
+# ---------------------------------------------------------------------------
+
+class TestParseRpcBody(unittest.TestCase):
+    def test_plain_json(self):
+        self.assertEqual(P._parse_rpc_body(b'{"id": 1}'), {"id": 1})
+
+    def test_sse(self):
+        raw = b'event: message\ndata: {"id": 2}\n\n'
+        self.assertEqual(P._parse_rpc_body(raw), {"id": 2})
+
+    def test_sse_skips_bad_data_lines(self):
+        raw = b'data: not-json\ndata: {"ok": true}\n'
+        self.assertEqual(P._parse_rpc_body(raw), {"ok": True})
+
+    def test_empty(self):
+        self.assertIsNone(P._parse_rpc_body(b""))
+        self.assertIsNone(P._parse_rpc_body(b"   \n"))
+
+    def test_garbage(self):
+        self.assertIsNone(P._parse_rpc_body(b"<html>proxy error</html>"))
+        self.assertIsNone(P._parse_rpc_body(b"{not json"))
+
+
+# ---------------------------------------------------------------------------
+# probe_one (reachability + tool counting)
+# ---------------------------------------------------------------------------
+
+class TestProbeOne(_ServerMixin):
+    def test_up_json_with_tool_count(self):
+        srv, url = _healthy_server(tool_count=3, sse=False)
+        self._servers.append(srv)
+        status, detail, latency, tools = P.probe_one(url)
+        self.assertEqual(status, "UP")
+        self.assertEqual(tools, 3)
+        self.assertIsNotNone(latency)
+
+    def test_up_sse_with_tool_count(self):
+        srv, url = _healthy_server(tool_count=2, sse=True)
+        self._servers.append(srv)
+        status, _detail, _lat, tools = P.probe_one(url)
+        self.assertEqual(status, "UP")
+        self.assertEqual(tools, 2)
+
+    def test_auth_gated_401_is_up(self):
+        def reply(_rpc, _h):
+            return (401, "application/json", b'{"error": "unauthorized"}')
+        _srv, url = self.serve(reply)
+        status, detail, latency, tools = P.probe_one(url)
+        self.assertEqual(status, "UP")
+        self.assertEqual(detail, "http 401")
+        self.assertIsNone(tools)
+
+    def test_5xx_is_down(self):
+        def reply(_rpc, _h):
+            return (503, "text/plain", b"upstream sad")
+        _srv, url = self.serve(reply)
+        status, detail, latency, tools = P.probe_one(url)
+        self.assertEqual(status, "DOWN")
+        self.assertEqual(detail, "http 503")
+        self.assertIsNone(latency)
+
+    def test_connection_refused_is_down(self):
+        # Grab a free port, then close it so nothing listens there.
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        status, detail, _lat, _tools = P.probe_one(f"http://127.0.0.1:{port}/mcp")
+        self.assertEqual(status, "DOWN")
+
+    def test_timeout_is_down(self):
+        def reply(_rpc, _h):
+            time.sleep(1.0)
+            return _json_rpc({})
+        _srv, url = self.serve(reply)
+        status, detail, _lat, _tools = P.probe_one(url, timeout=0.2)
+        self.assertEqual(status, "DOWN")
+
+    def test_tools_list_failure_leaves_count_none(self):
+        def reply(rpc, _h):
+            if rpc.get("method") == "initialize":
+                return _json_rpc({"protocolVersion": "2025-06-18"})
+            return (500, "text/plain", b"nope")
+        _srv, url = self.serve(reply)
+        status, _detail, _lat, tools = P.probe_one(url)
+        self.assertEqual(status, "UP")   # tools/list failure must not flip DOWN
+        self.assertIsNone(tools)
+
+
+# ---------------------------------------------------------------------------
+# func_check (canaries) — including the SSE-vs-plain-JSON regression
+# ---------------------------------------------------------------------------
+
+def _canary_result(text, is_error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+class TestFuncCheck(_ServerMixin):
+    def test_plain_json_success_regression(self):
+        """Regression: canaries used to parse only SSE responses, so a server
+        answering tools/call with plain application/json false-failed with
+        ERROR no-data."""
+        def reply(_rpc, _h):
+            return _json_rpc(_canary_result("3 items found"))
+        _srv, url = self.serve(reply)
+        ok, kind, detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertTrue(ok)
+        self.assertEqual(kind, "OK")
+
+    def test_sse_success(self):
+        def reply(rpc, _h):
+            return _sse_rpc({"jsonrpc": "2.0", "id": rpc.get("id"),
+                             "result": _canary_result("sunny")})
+        _srv, url = self.serve(reply)
+        ok, kind, _detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertTrue(ok)
+        self.assertEqual(kind, "OK")
+
+    def test_rpc_error_auth_classified(self):
+        def reply(rpc, _h):
+            body = json.dumps({"jsonrpc": "2.0", "id": rpc.get("id"),
+                               "error": {"code": -32000,
+                                         "message": "oauth invalid_grant: token revoked"}}).encode()
+            return (200, "application/json", body)
+        _srv, url = self.serve(reply)
+        ok, kind, detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "AUTH")
+        self.assertIn("invalid_grant", detail)
+
+    def test_rpc_error_generic_classified(self):
+        def reply(rpc, _h):
+            body = json.dumps({"jsonrpc": "2.0", "id": rpc.get("id"),
+                               "error": {"code": -32000,
+                                         "message": "upstream exploded"}}).encode()
+            return (200, "application/json", body)
+        _srv, url = self.serve(reply)
+        ok, kind, _detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "ERROR")
+
+    def test_is_error_content_auth(self):
+        def reply(_rpc, _h):
+            return _json_rpc(_canary_result("auth: refresh failed", is_error=True))
+        _srv, url = self.serve(reply)
+        ok, kind, _detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "AUTH")
+
+    def test_is_error_content_generic(self):
+        def reply(_rpc, _h):
+            return _json_rpc(_canary_result("something broke", is_error=True))
+        _srv, url = self.serve(reply)
+        ok, kind, _detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "ERROR")
+
+    def test_healthy_text_with_token_word_not_flagged(self):
+        # "nextPageToken" style content must not be mistaken for an error.
+        def reply(_rpc, _h):
+            return _json_rpc(_canary_result('{"items": [], "nextPageToken": "abc"}'))
+        _srv, url = self.serve(reply)
+        ok, kind, _detail = P.func_check(url, "tickets", "list_issues", {})
+        self.assertTrue(ok)
+
+    def test_unreachable(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        ok, kind, _detail = P.func_check(f"http://127.0.0.1:{port}/mcp",
+                                         "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "UNREACHABLE")
+
+    def test_empty_body_is_error(self):
+        def reply(_rpc, _h):
+            return (200, "application/json", b"")
+        _srv, url = self.serve(reply)
+        ok, kind, detail = P.func_check(url, "weather", "get_forecast", {})
+        self.assertFalse(ok)
+        self.assertEqual(kind, "ERROR")
+        self.assertEqual(detail, "no-data")
+
+    def test_bearer_header_sent_from_env(self):
+        def reply(_rpc, _h):
+            return _json_rpc(_canary_result("ok"))
+        srv, url = self.serve(reply)
+        os.environ["PROBE_BEARER_WEATHER"] = "s3cret-bearer"
+        try:
+            P.func_check(url, "weather", "get_forecast", {})
+        finally:
+            del os.environ["PROBE_BEARER_WEATHER"]
+        _rpc, headers = srv.requests[0]
+        self.assertEqual(headers.get("Authorization"), "Bearer s3cret-bearer")
+
+    def test_no_bearer_header_by_default(self):
+        def reply(_rpc, _h):
+            return _json_rpc(_canary_result("ok"))
+        srv, url = self.serve(reply)
+        P.func_check(url, "weather", "get_forecast", {})
+        _rpc, headers = srv.requests[0]
+        self.assertNotIn("Authorization", headers)
+
+
+# ---------------------------------------------------------------------------
+# load_config
+# ---------------------------------------------------------------------------
+
+class TestLoadConfig(unittest.TestCase):
+    def _write(self, obj) -> str:
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as fh:
+            if isinstance(obj, str):
+                fh.write(obj)
+            else:
+                json.dump(obj, fh)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_valid_full_config(self):
+        path = self._write({
+            "targets": {"weather": "http://weather-mcp:8080/mcp"},
+            "canaries": {"weather": ["weather", "get_forecast", {"city": "Oslo"}]},
+            "containers": {"weather": "weather-mcp"},
+        })
+        cfg = P.load_config(path)
+        self.assertEqual(cfg.targets["weather"], "http://weather-mcp:8080/mcp")
+        self.assertEqual(cfg.canaries["weather"],
+                         ("weather", "get_forecast", {"city": "Oslo"}))
+        self.assertEqual(cfg.containers["weather"], "weather-mcp")
+
+    def test_canary_args_optional(self):
+        path = self._write({
+            "targets": {"w": "http://w:1/mcp"},
+            "canaries": {"w": ["w", "ping"]},
+        })
+        cfg = P.load_config(path)
+        self.assertEqual(cfg.canaries["w"], ("w", "ping", {}))
+
+    def test_targets_only_is_valid(self):
+        path = self._write({"targets": {"w": "https://w.example/mcp"}})
+        cfg = P.load_config(path)
+        self.assertEqual(cfg.canaries, {})
+        self.assertEqual(cfg.containers, {})
+
+    def test_missing_file(self):
+        with self.assertRaises(P.ConfigError):
+            P.load_config("/nonexistent/targets.json")
+
+    def test_invalid_json(self):
+        path = self._write("{not json")
+        with self.assertRaises(P.ConfigError):
+            P.load_config(path)
+
+    def test_empty_targets_rejected(self):
+        path = self._write({"targets": {}})
+        with self.assertRaises(P.ConfigError):
+            P.load_config(path)
+
+    def test_non_http_url_rejected(self):
+        path = self._write({"targets": {"w": "ftp://w/mcp"}})
+        with self.assertRaises(P.ConfigError):
+            P.load_config(path)
+
+    def test_canary_unknown_server_rejected(self):
+        path = self._write({"targets": {"w": "http://w:1/mcp"},
+                            "canaries": {"x": ["ghost", "ping"]}})
+        with self.assertRaises(P.ConfigError):
+            P.load_config(path)
+
+    def test_container_not_a_target_rejected(self):
+        path = self._write({"targets": {"w": "http://w:1/mcp"},
+                            "containers": {"ghost": "ghost-mcp"}})
+        with self.assertRaises(P.ConfigError):
+            P.load_config(path)
+
+    def test_malformed_canary_rejected(self):
+        path = self._write({"targets": {"w": "http://w:1/mcp"},
+                            "canaries": {"w": "not-a-list"}})
+        with self.assertRaises(P.ConfigError):
+            P.load_config(path)
+
+
+# ---------------------------------------------------------------------------
+# State machine: reachability_tick / canary_tick (alert emission)
+# ---------------------------------------------------------------------------
+
+UP_RESULT = ("UP", "200 12ms tools=3", 0.012, 3)
+DOWN_RESULT = ("DOWN", "URLError", None, None)
+
+
+class TestReachabilityTick(unittest.TestCase):
+    def setUp(self):
+        P._SERVER_STATE.clear()
+        self.alerts = []
+        self.spool = tempfile.mkdtemp()
+        self.fails = {"weather": 0}
+        self.down = {"weather": False}
+
+    def _tick(self, result, containers=None):
+        return P.reachability_tick(
+            "weather", result, self.fails, self.down,
+            containers if containers is not None else {},
+            spool_dir=self.spool, alert=self.alerts.append, threshold=3)
+
+    def test_no_alert_below_threshold(self):
+        self._tick(DOWN_RESULT)
+        self._tick(DOWN_RESULT)
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(self.fails["weather"], 2)
+        self.assertFalse(self.down["weather"])
+
+    def test_down_alert_at_threshold_no_container(self):
+        for _ in range(3):
+            self._tick(DOWN_RESULT)
+        self.assertTrue(self.down["weather"])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("MCP DOWN", self.alerts[0])
+        self.assertIn("manual fix", self.alerts[0])
+
+    def test_down_alert_writes_spool_request(self):
+        for _ in range(3):
+            self._tick(DOWN_RESULT, containers={"weather": "weather-mcp"})
+        req = os.path.join(self.spool, "weather-mcp.req")
+        self.assertTrue(os.path.exists(req))
+        with open(req) as fh:
+            self.assertEqual(fh.read(), "weather")
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("Restart requested", self.alerts[0])
+
+    def test_no_repeat_alert_while_down(self):
+        for _ in range(5):
+            self._tick(DOWN_RESULT)
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_recovery_alert(self):
+        for _ in range(3):
+            self._tick(DOWN_RESULT)
+        self._tick(UP_RESULT)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertIn("recovered", self.alerts[1])
+        self.assertFalse(self.down["weather"])
+        self.assertEqual(self.fails["weather"], 0)
+
+    def test_up_when_healthy_is_silent(self):
+        self._tick(UP_RESULT)
+        self._tick(UP_RESULT)
+        self.assertEqual(self.alerts, [])
+
+    def test_metrics_state_updated(self):
+        self._tick(UP_RESULT)
+        st = P._SERVER_STATE["weather"]
+        self.assertEqual(st["up"], 1)
+        self.assertEqual(st["tools"], 3)
+        self._tick(DOWN_RESULT)
+        st = P._SERVER_STATE["weather"]
+        self.assertEqual(st["up"], 0)
+        self.assertEqual(st["fails"], 1)
+
+
+class TestCanaryTick(unittest.TestCase):
+    def setUp(self):
+        P._CANARY_STATE.clear()
+        self.alerts = []
+        self.func_down = {"weather": False}
+
+    def _tick(self, outcome):
+        return P.canary_tick("weather", "get_forecast", outcome,
+                             self.func_down, alert=self.alerts.append)
+
+    def test_auth_failure_alerts_once(self):
+        self._tick((False, "AUTH", "oauth refresh failed"))
+        self._tick((False, "AUTH", "oauth refresh failed"))
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("AUTH", self.alerts[0])
+        self.assertIn("re-auth", self.alerts[0])
+        self.assertTrue(self.func_down["weather"])
+
+    def test_error_failure_alert_text(self):
+        self._tick((False, "ERROR", "boom"))
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("ERROR", self.alerts[0])
+        self.assertNotIn("re-auth", self.alerts[0])
+
+    def test_recovery_alert(self):
+        self._tick((False, "ERROR", "boom"))
+        self._tick((True, "OK", "fine"))
+        self.assertEqual(len(self.alerts), 2)
+        self.assertIn("recovery", self.alerts[1])
+        self.assertFalse(self.func_down["weather"])
+
+    def test_ok_when_healthy_is_silent(self):
+        self._tick((True, "OK", "fine"))
+        self.assertEqual(self.alerts, [])
+
+    def test_metrics_state_updated(self):
+        self._tick((False, "AUTH", "oauth refresh failed"))
+        cs = P._CANARY_STATE["weather"]
+        self.assertEqual(cs["ok"], 0)
+        self.assertEqual(cs["kind"], "AUTH")
+        self._tick((True, "OK", "fine"))
+        cs = P._CANARY_STATE["weather"]
+        self.assertEqual(cs["ok"], 1)
+        self.assertIn("last_success", cs)
+
+
+# ---------------------------------------------------------------------------
+# Prometheus rendering
+# ---------------------------------------------------------------------------
+
+class TestRenderMetrics(unittest.TestCase):
+    def setUp(self):
+        P._SERVER_STATE.clear()
+        P._CANARY_STATE.clear()
+
+    def test_render(self):
+        P._SERVER_STATE["weather"] = {"up": 1, "fails": 0, "latency": 0.0412,
+                                      "tools": 6, "last_success": 1750000000.0}
+        P._SERVER_STATE["tickets"] = {"up": 0, "fails": 3}
+        P._CANARY_STATE["weather"] = {"ok": 0, "kind": "AUTH",
+                                      "last_success": 1750000000.0}
+        out = P._render_metrics()
+        self.assertIn('mcp_probe_up{server="weather"} 1', out)
+        self.assertIn('mcp_probe_latency_seconds{server="weather"} 0.0412', out)
+        self.assertIn('mcp_probe_tools{server="weather"} 6', out)
+        self.assertIn('mcp_probe_up{server="tickets"} 0', out)
+        self.assertIn('mcp_probe_consecutive_failures{server="tickets"} 3', out)
+        self.assertIn('mcp_canary_ok{canary="weather"} 0', out)
+        self.assertIn('mcp_canary_auth_error{canary="weather"} 1', out)
+        self.assertIn('mcp_probe_last_success_timestamp_seconds{server="weather"} 1750000000', out)
+
+    def test_label_values_escaped(self):
+        P._SERVER_STATE['we"ird\\name'] = {"up": 1, "fails": 0}
+        out = P._render_metrics()
+        self.assertIn('mcp_probe_up{server="we\\"ird\\\\name"} 1', out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

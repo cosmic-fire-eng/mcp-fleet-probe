@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run tests (stdlib only, no deps to install)
+        run: python -m unittest discover -v
+
+  scrub-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Secret / hygiene gate
+        run: bash scripts/scrub-check.sh
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Config validation fails fast without a config
+        run: |
+          if python probe.py; then
+            echo "expected non-zero exit without targets.json" >&2
+            exit 1
+          fi
+      - name: Example configs are valid
+        run: |
+          python - <<'EOF'
+          import json, probe
+          cfg = probe.load_config("targets.example.json")
+          assert cfg.targets and cfg.canaries and cfg.containers
+          json.load(open("staleness-manifest.example.json"))
+          print("examples OK")
+          EOF

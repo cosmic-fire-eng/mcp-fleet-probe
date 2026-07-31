@@ -1,0 +1,32 @@
+# mcp-fleet-probe — run it on the same Docker network as your MCP servers so
+# their docker-DNS names resolve from inside the probe container.
+services:
+  mcp-fleet-probe:
+    build:
+      context: .
+    image: mcp-fleet-probe:0.1.0
+    container_name: mcp-fleet-probe
+    restart: unless-stopped
+    mem_limit: 128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: ./.env
+        required: false   # cp .env.example .env to enable Telegram alerts
+    volumes:
+      - ./targets.json:/app/targets.json:ro
+      # Optional: restart-request spool, consumed by a host-side script with
+      # its own allowlist + rate limit (see contrib/restart-spool-consumer.sh).
+      # Remove this mount if you leave "containers" empty in targets.json.
+      - /run/mcp-fleet-probe-restart:/run/mcp-fleet-probe-restart
+    ports:
+      - "9814:9814"   # Prometheus /metrics
+    networks:
+      - mcp-net
+
+networks:
+  mcp-net:
+    external: true
+    name: mcp-net   # <-- change to the Docker network your MCP servers share

@@ -1,0 +1,20 @@
+[
+  {
+    "secret": "weather.api-key",
+    "source": "/etc/my-secrets/weather.api-key",
+    "container": "weather-mcp",
+    "env_var": "WEATHER_API_KEY"
+  },
+  {
+    "secret": "tickets.api-token",
+    "source": "/etc/my-secrets/tickets.api-token",
+    "container": "tickets-mcp",
+    "env_var": "TICKETS_API_TOKEN"
+  },
+  {
+    "secret": "_example_external_source_is_skipped",
+    "source": "external:some-item",
+    "container": "some-mcp",
+    "env_var": "SOME_TOKEN"
+  }
+]
