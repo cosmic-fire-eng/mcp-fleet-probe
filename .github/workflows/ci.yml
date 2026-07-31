@@ -20,6 +20,14 @@ jobs:
         run: python -m unittest discover -v
 
   scrub-gate:
+    # push only. On pull_request the checkout is a synthetic merge commit
+    # committed by "GitHub <noreply@github.com>", and external contributors'
+    # commits carry their own identity — both correctly fail the gate's
+    # publishing-identity allowlist, so the job would fail every external PR.
+    # Fork PRs also cannot see the SCRUB_PRIVATE_PATTERNS secret. Everything
+    # the gate protects is re-checked on push once the PR is merged (and
+    # locally via the pre-push hook); tests + smoke still run on PRs.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
