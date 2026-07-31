@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for the secret-staleness probe. Stdlib unittest only; no
-docker, no network, no real secrets — value readers are injected."""
+docker, no real secrets — value readers are injected. The webhook-sink tests
+use a loopback HTTP receiver (no external network)."""
+import http.server
 import json
 import os
 import tempfile
+import threading
 import unittest
 
 import staleness as S
@@ -195,6 +198,72 @@ class TestMainExitCode(unittest.TestCase):
             rc = S.main(["--manifest", self._missing_manifest(d),
                          "--dry-run", "--fail-on-missing"])
             self.assertEqual(rc, 1)
+
+
+class TestWebhookSink(unittest.TestCase):
+    """The generic webhook shares reconcile()'s transition dedup and the
+    fingerprint-only invariant — proven with a real loopback receiver and
+    two real main() runs against the same state file."""
+
+    def _webhook_server(self):
+        posts = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                n = int(self.headers.get("Content-Length", 0))
+                posts.append(json.loads(self.rfile.read(n)))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *_):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return posts, f"http://127.0.0.1:{srv.server_address[1]}/hook"
+
+    def test_stale_alert_hits_webhook_once_and_dedups_via_state(self):
+        posts, url = self._webhook_server()
+        with tempfile.TemporaryDirectory() as d:
+            mpath = os.path.join(d, "m.json")
+            spath = os.path.join(d, "sec")
+            state = os.path.join(d, "state.json")
+            with open(spath, "w") as fh:
+                fh.write("ROTATED\n")
+            with open(mpath, "w") as fh:
+                json.dump([{"secret": "example", "source": spath,
+                            "container": "example-mcp",
+                            "env_var": "EXAMPLE"}], fh)
+            saved = (S.read_consumer_env, S.WEBHOOK_URL,
+                     S.TG_BOT_TOKEN, S.TG_CHAT_ID)
+            S.read_consumer_env = lambda c, v, inspect_fn=None: (True, "OLDKEY")
+            S.WEBHOOK_URL = url
+            S.TG_BOT_TOKEN = S.TG_CHAT_ID = ""
+            try:
+                rc1 = S.main(["--manifest", mpath, "--state-file", state])
+                rc2 = S.main(["--manifest", mpath, "--state-file", state])
+            finally:
+                (S.read_consumer_env, S.WEBHOOK_URL,
+                 S.TG_BOT_TOKEN, S.TG_CHAT_ID) = saved
+        self.assertEqual((rc1, rc2), (1, 1))   # drift still exits 1 both runs
+        self.assertEqual(len(posts), 1)        # but alerts only on transition
+        self.assertEqual(posts[0]["source"], "mcp-fleet-probe/staleness")
+        self.assertIn("STALE", posts[0]["text"])
+        # Security invariant holds on the webhook path too: fingerprints only.
+        self.assertNotIn("ROTATED", posts[0]["text"])
+        self.assertNotIn("OLDKEY", posts[0]["text"])
+
+    def test_webhook_failure_is_swallowed(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        S.webhook_alert("x", url=f"http://127.0.0.1:{port}/hook")  # no raise
 
 
 if __name__ == "__main__":

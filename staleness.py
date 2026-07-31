@@ -29,7 +29,7 @@ This probe NEVER reads, logs, or transmits a raw secret value. It only ever
 emits a salted, truncated SHA-256 fingerprint. A fingerprint cannot be
 reversed to the secret and (with the per-run salt) cannot be brute-forced
 offline across the small space of likely API keys from log capture alone.
-Telegram alerts and the JSON report carry fingerprints only.
+Alerts (Telegram and/or webhook) and the JSON report carry fingerprints only.
 
 WHERE THIS RUNS
 ---------------
@@ -73,6 +73,7 @@ import os
 import secrets as _secrets
 import subprocess
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass, asdict
 
@@ -228,6 +229,42 @@ def evaluate(
 
 
 # ---- alerting + state (mirrors probe.py's transition-only model) ----
+# Same two sinks as probe.py: Telegram and a generic JSON webhook
+# (ALERT_WEBHOOK_URL). Whether an alert fires is decided by reconcile()'s
+# transition diff before the sink layer runs, so both sinks share the same
+# dedup semantics — and both carry fingerprints only, never raw secrets.
+
+WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+
+
+def webhook_alert(text: str, url: str | None = None) -> None:
+    """POST {"source": "mcp-fleet-probe/staleness", "text": ..., "ts": ...}
+    to the configured webhook. Failures are logged, never raised."""
+    url = WEBHOOK_URL if url is None else url
+    if not url:
+        return
+    payload = {"source": "mcp-fleet-probe/staleness", "text": text,
+               "ts": int(time.time())}
+    try:
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10)
+    except Exception as e:  # noqa: BLE001
+        log.error("webhook alert failed (%s): %s", type(e).__name__, e)
+
+
+def send_alert(text: str) -> None:
+    """Fan one alert out to every configured sink; log-only if none is."""
+    tg = bool(TG_BOT_TOKEN and TG_CHAT_ID)
+    if not tg and not WEBHOOK_URL:
+        log.warning("[alert suppressed — no alert sink configured] %s", text)
+        return
+    if tg:
+        tg_alert(text)
+    if WEBHOOK_URL:
+        webhook_alert(text)
+
 
 def tg_alert(text: str) -> None:
     if not (TG_BOT_TOKEN and TG_CHAT_ID):
@@ -344,7 +381,7 @@ def main(argv=None) -> int:
         alerts = reconcile(findings, state)
         for line in alerts:
             log.info("ALERT %s", line.replace("*", "").replace("`", ""))
-            tg_alert(line)
+            send_alert(line)
         save_state(args.state_file, state)
 
     # Non-zero exit if any drift (and, opted-in, any unverifiable binding),
