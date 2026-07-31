@@ -490,8 +490,10 @@ def canary_tick(cname: str, tool: str, outcome: tuple, func_down: dict,
             icon = "🔑" if kind == "AUTH" else "⚠️"
             extra = (" Likely an expired/revoked upstream credential "
                      "— needs re-auth." if kind == "AUTH" else "")
-            _alert(f"{icon} *MCP {kind}*: `{cname}` is reachable but "
-                   f"its canary `{tool}` failed — {detail}.{extra}")
+            how = ("could not be reached for" if kind == "UNREACHABLE"
+                   else "is reachable but failed")
+            _alert(f"{icon} *MCP {kind}*: `{cname}` {how} "
+                   f"its canary `{tool}` — {detail}.{extra}")
     return sent
 
 
