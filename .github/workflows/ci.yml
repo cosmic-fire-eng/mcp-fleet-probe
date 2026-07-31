@@ -23,6 +23,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gate scans full history + commit metadata
+      # The site-specific denylist never lives in the repo. Maintainers store
+      # it in the SCRUB_PRIVATE_PATTERNS repository secret; without it the
+      # gate still runs its generic checks and says so loudly.
+      - name: Materialize private denylist (optional repo secret)
+        env:
+          SCRUB_PRIVATE_PATTERNS: ${{ secrets.SCRUB_PRIVATE_PATTERNS }}
+        run: |
+          if [ -n "${SCRUB_PRIVATE_PATTERNS:-}" ]; then
+            printf '%s\n' "$SCRUB_PRIVATE_PATTERNS" > .scrub-patterns
+            echo "private denylist: loaded from repository secret"
+          else
+            echo "::warning title=scrub gate degraded::SCRUB_PRIVATE_PATTERNS secret not set — gate runs generic checks + identity allowlist only"
+          fi
       - name: Secret / hygiene gate
         run: bash scripts/scrub-check.sh
 

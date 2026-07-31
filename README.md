@@ -212,9 +212,13 @@ without mocks. CI runs the suite on Python 3.10–3.13 plus the scrub gate and
 a config-validation smoke test.
 
 `scripts/scrub-check.sh` doubles as a pre-push hook
-(`ln -s ../../scripts/scrub-check.sh .git/hooks/pre-push`); it also reads an
-optional untracked `.scrub-patterns` file for terms you never want in a
-public tree.
+(`ln -s ../../scripts/scrub-check.sh .git/hooks/pre-push`). It scans the
+tracked tree, the full git history, and every commit's metadata, and enforces
+the publishing-identity allowlist. Beyond the built-in generic secret shapes
+it reads an optional untracked `.scrub-patterns` file (or, in CI, the
+`SCRUB_PRIVATE_PATTERNS` repository secret) for site-specific terms you never
+want in a public tree; when that list is absent the gate says so loudly
+instead of silently passing.
 
 ## Limitations
 
