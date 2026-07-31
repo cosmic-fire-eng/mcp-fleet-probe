@@ -29,6 +29,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -65,6 +66,19 @@ _AUTH_KW = ("oauth", "invalid_grant", "unauthorized", "refresh failed",
 
 class ConfigError(Exception):
     """Raised when the targets file is missing or malformed."""
+
+
+# Docker's own container-name alphabet: /[a-zA-Z0-9][a-zA-Z0-9_.-]+/.
+# Enforcing it here also guarantees a name can never smuggle a path separator
+# or dot-segment into the restart-spool filename ("../../etc/cron.d/x"), even
+# though the config is operator-trusted — defense in depth.
+_CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+
+def _safe_container_name(name: str) -> bool:
+    # No '/', '\' or leading '.' can match, so the spooled "<name>.req" can
+    # never resolve outside the spool directory.
+    return bool(_CONTAINER_NAME_RE.match(name))
 
 
 @dataclass
@@ -127,9 +141,15 @@ def load_config(path: str) -> FleetConfig:
             for k, v in containers.items()):
         raise ConfigError(f'{path}: "containers" must be an object of '
                           f'server name -> docker container name')
-    for name in containers:
+    for name, cont in containers.items():
         if name not in targets:
             raise ConfigError(f'{path}: containers entry "{name}" is not in "targets"')
+        if not _safe_container_name(cont):
+            raise ConfigError(
+                f'{path}: container name {cont!r} for "{name}" is not a valid '
+                f'docker container name ([a-zA-Z0-9][a-zA-Z0-9_.-]*) — it is '
+                f'also used as the restart-spool filename and must not '
+                f'contain path separators')
 
     return FleetConfig(targets=dict(targets), canaries=canaries,
                        containers=dict(containers))
@@ -451,6 +471,12 @@ def reachability_tick(name: str, result: tuple, fails: dict, down: dict,
         log.error("DOWN %s (%s)", name, detail)
         if name in containers:  # request auto-restart via the spool
             try:
+                # Belt-and-braces re-check (load_config already validates):
+                # the container name becomes a filename, so it must never be
+                # able to escape the spool directory.
+                if not _safe_container_name(containers[name]):
+                    raise ValueError(
+                        f"unsafe container name {containers[name]!r}")
                 os.makedirs(spool_dir, exist_ok=True)
                 with open(os.path.join(spool_dir, f"{containers[name]}.req"), "w") as f:
                     f.write(name)

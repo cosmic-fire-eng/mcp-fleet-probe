@@ -466,6 +466,23 @@ class TestLoadConfig(unittest.TestCase):
         with self.assertRaises(P.ConfigError):
             P.load_config(path)
 
+    def test_container_name_path_tricks_rejected(self):
+        # The container name becomes the restart-spool filename; anything that
+        # could traverse out of the spool dir must be rejected at load time,
+        # even though the config is operator-trusted (defense in depth).
+        for evil in ("../../etc/cron.d/evil", "a/b", "/etc/passwd",
+                     "..", ".hidden", "", "back\\slash", "-leading-dash"):
+            path = self._write({"targets": {"w": "http://w:1/mcp"},
+                                "containers": {"w": evil}})
+            with self.assertRaises(P.ConfigError, msg=f"accepted {evil!r}"):
+                P.load_config(path)
+
+    def test_normal_docker_container_names_accepted(self):
+        for ok in ("weather-mcp", "stack_web.1", "a", "A1-b_c.d"):
+            path = self._write({"targets": {"w": "http://w:1/mcp"},
+                                "containers": {"w": ok}})
+            self.assertEqual(P.load_config(path).containers["w"], ok)
+
 
 # ---------------------------------------------------------------------------
 # State machine: reachability_tick / canary_tick (alert emission)
@@ -513,6 +530,18 @@ class TestReachabilityTick(unittest.TestCase):
             self.assertEqual(fh.read(), "weather")
         self.assertEqual(len(self.alerts), 1)
         self.assertIn("Restart requested", self.alerts[0])
+
+    def test_hostile_container_name_never_escapes_spool(self):
+        # Belt-and-braces at the write site: even if a hostile name slipped
+        # past config validation, no file may be created outside the spool dir
+        # — the DOWN alert degrades to "restart request FAILED" instead.
+        escape_target = os.path.join(os.path.dirname(self.spool), "escape.req")
+        for _ in range(3):
+            self._tick(DOWN_RESULT, containers={"weather": "../escape"})
+        self.assertFalse(os.path.exists(escape_target))
+        self.assertEqual(os.listdir(self.spool), [])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("FAILED", self.alerts[0])
 
     def test_no_repeat_alert_while_down(self):
         for _ in range(5):
