@@ -176,6 +176,26 @@ class TestMainExitCode(unittest.TestCase):
         rc = S.main(["--manifest", "/nonexistent/none.json", "--dry-run"])
         self.assertEqual(rc, 2)
 
+    def _missing_manifest(self, d):
+        """Manifest whose canonical secret file does not exist on disk."""
+        mpath = os.path.join(d, "m.json")
+        with open(mpath, "w") as fh:
+            json.dump([{"secret": "example",
+                        "source": os.path.join(d, "no-such-secret"),
+                        "container": "example-mcp", "env_var": "EXAMPLE"}], fh)
+        return mpath
+
+    def test_missing_exits_0_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc = S.main(["--manifest", self._missing_manifest(d), "--dry-run"])
+            self.assertEqual(rc, 0)
+
+    def test_fail_on_missing_exits_1(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc = S.main(["--manifest", self._missing_manifest(d),
+                         "--dry-run", "--fail-on-missing"])
+            self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -47,6 +47,11 @@ USAGE
   python3 staleness.py --manifest staleness-manifest.json --json     # JSON report
   python3 staleness.py --manifest staleness-manifest.json --dry-run  # no alert, no state write
 
+Exit codes: 1 if any binding is STALE, 2 on a bad manifest, else 0.
+MISSING_CANONICAL / MISSING_CONSUMER exit 0 by default (they alert on
+transition, but a stopped container / not-yet-provisioned secret is often
+intentional); pass --fail-on-missing to make them exit 1 too.
+
 Manifest schema (staleness-manifest.example.json): a list of bindings
   {
     "secret":    "weather.api-key",             # logical name (for reports)
@@ -304,6 +309,12 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest", required=True, help="path to bindings manifest JSON")
     ap.add_argument("--json", action="store_true", help="print JSON report to stdout")
     ap.add_argument("--dry-run", action="store_true", help="no alerts, no state write")
+    ap.add_argument("--fail-on-missing", action="store_true",
+                    help="also exit 1 on MISSING_CANONICAL / MISSING_CONSUMER "
+                         "(a binding that could not be verified). Default is "
+                         "exit 0 for those: a stopped container or a not-yet-"
+                         "provisioned secret file is often intentional, and "
+                         "they already alert on transition.")
     ap.add_argument("--state-file", default=STATE_FILE)
     args = ap.parse_args(argv)
 
@@ -319,8 +330,10 @@ def main(argv=None) -> int:
 
     findings = evaluate(manifest)
     n_stale = sum(1 for f in findings if f.status == STALE)
-    log.info("evaluated %d bindings — %d STALE, %d in-sync",
-             len(findings), n_stale,
+    n_missing = sum(1 for f in findings
+                    if f.status in (MISSING_CANONICAL, MISSING_CONSUMER))
+    log.info("evaluated %d bindings — %d STALE, %d MISSING, %d in-sync",
+             len(findings), n_stale, n_missing,
              sum(1 for f in findings if f.status == IN_SYNC))
 
     if args.json:
@@ -334,8 +347,11 @@ def main(argv=None) -> int:
             tg_alert(line)
         save_state(args.state_file, state)
 
-    # Non-zero exit if any drift, so a systemd/cron wrapper can surface it.
-    return 1 if n_stale else 0
+    # Non-zero exit if any drift (and, opted-in, any unverifiable binding),
+    # so a systemd/cron wrapper can surface it.
+    if n_stale or (args.fail_on_missing and n_missing):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
