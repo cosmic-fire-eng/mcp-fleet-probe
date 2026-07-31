@@ -255,7 +255,9 @@ def load_state(path: str) -> dict:
 
 
 def save_state(path: str, state: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    state_dir = os.path.dirname(path)
+    if state_dir:  # bare filename => current directory, nothing to create
+        os.makedirs(state_dir, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=2, sort_keys=True)
