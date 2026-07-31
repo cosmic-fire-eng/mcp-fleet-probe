@@ -259,6 +259,37 @@ class TestSseHangDoesNotBlock(_ServerMixin):
         self.assertEqual(kind, "ERROR")
         self.assertEqual(detail, "no-data")
 
+    def test_read_bounded_caps_a_flooding_stream(self):
+        """A server that floods garbage SSE data as fast as it can attacks
+        memory rather than time: the read must stop at the byte cap, well
+        before the time budget."""
+        def flood(_rpc, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            chunk = b"data: " + b"A" * 8190 + b"\n"   # never parses as JSON
+            hard_cap = time.monotonic() + 30
+            try:
+                while (time.monotonic() < hard_cap
+                       and not getattr(handler.server, "stop", False)):
+                    handler.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return None
+
+        srv, url = self.serve(flood)
+        req = urllib.request.Request(
+            url, data=b"{}", method="POST",
+            headers={"Content-Type": "application/json"})
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=10) as r:
+            buf = P._read_bounded(r, 10)
+        elapsed = time.monotonic() - t0
+        srv.stop = True
+        # Cap is checked between chunks, so allow one chunk of overshoot.
+        self.assertLessEqual(len(buf), P._MAX_BODY_BYTES + 8192)
+        self.assertLess(elapsed, 8.0)   # size cap fires long before the budget
+
     def test_read_bounded_stops_early_on_complete_message(self):
         """The bounded read must not wait out its full budget once a complete
         JSON-RPC message has arrived (normal servers stay fast)."""
