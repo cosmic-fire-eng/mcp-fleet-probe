@@ -25,6 +25,7 @@ runs as a container on that same network.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -158,10 +159,45 @@ def _parse_rpc_body(raw: bytes) -> dict | None:
     return None
 
 
+# Response bodies larger than this are cut off — an initialize / tools/list /
+# tools/call reply is nowhere near it, and an endless stream must not be
+# allowed to buffer forever.
+_MAX_BODY_BYTES = 1 << 20  # 1 MiB
+
+
+def _read_bounded(resp, budget_s: float, max_bytes: int = _MAX_BODY_BYTES) -> bytes:
+    """Read an HTTP response body under a hard wall-clock budget.
+
+    A Streamable-HTTP server may answer over an SSE stream that it holds open
+    with keepalives — spec-legal. A plain ``resp.read()`` then blocks until an
+    EOF that never comes, because each keepalive resets the socket timeout;
+    since probing is sequential, ONE such server would stall monitoring for
+    the whole fleet. So: read in small chunks against a monotonic deadline,
+    and return early as soon as the buffer already parses as a complete
+    JSON-RPC message. On deadline (or the size cap) return whatever arrived —
+    the caller treats an unparseable body as "no data", never as a hang.
+    """
+    deadline = time.monotonic() + budget_s
+    buf = bytearray()
+    while time.monotonic() < deadline and len(buf) < max_bytes:
+        try:
+            chunk = resp.read1(8192)
+        except (OSError, http.client.HTTPException, ValueError):
+            break  # per-chunk socket timeout, torn connection, closed stream
+        if not chunk:
+            break  # true EOF
+        buf += chunk
+        if _parse_rpc_body(bytes(buf)) is not None:
+            break  # complete JSON-RPC message — no need to wait for more
+    return bytes(buf)
+
+
 def _rpc(url: str, payload: dict, session: str | None = None,
          timeout: float | None = None):
     """POST a JSON-RPC message. Return (http_status, parsed_body_or_None,
-    session_id_header_or_None). Raises like urlopen on transport errors."""
+    session_id_header_or_None). Raises like urlopen on transport errors.
+    The body read is bounded (see _read_bounded) so a held-open SSE response
+    can delay this call by at most ~2x timeout, never hang it."""
     if timeout is None:
         timeout = TIMEOUT_S
     headers = {"Content-Type": "application/json",
@@ -172,7 +208,7 @@ def _rpc(url: str, payload: dict, session: str | None = None,
                                  method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         sid = r.headers.get("Mcp-Session-Id")
-        return r.status, _parse_rpc_body(r.read()), sid
+        return r.status, _parse_rpc_body(_read_bounded(r, timeout)), sid
 
 
 def probe_one(url: str, timeout: float | None = None) -> tuple[str, str, float | None, int | None]:
@@ -241,8 +277,9 @@ def func_check(url: str, name: str, tool: str, args: dict) -> tuple[bool, str, s
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             # Servers may answer tools/call as plain JSON or as an SSE stream —
-            # both are spec-legal; parse either.
-            res = _parse_rpc_body(r.read())
+            # both are spec-legal; parse either. Bounded read: a stream held
+            # open with keepalives must not hang the canary pass.
+            res = _parse_rpc_body(_read_bounded(r, 15))
     except Exception as e:
         return (False, "UNREACHABLE", type(e).__name__)
     if not res:

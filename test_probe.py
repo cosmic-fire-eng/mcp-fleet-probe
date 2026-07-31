@@ -202,6 +202,75 @@ class TestProbeOne(_ServerMixin):
 
 
 # ---------------------------------------------------------------------------
+# The held-open-SSE hang: one server streaming keepalives forever must not
+# stall the (sequential) probe loop
+# ---------------------------------------------------------------------------
+
+def _sse_keepalive_hang_reply(_rpc, handler):
+    """Spec-legal pathological server: 200 + text/event-stream, then keepalive
+    comments forever — never a data event, never EOF. Each write resets the
+    client's socket timeout, which is exactly what made a plain .read() hang
+    indefinitely. The loop ends when the client hangs up (or after a hard cap
+    so the test can never wedge the suite)."""
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    hard_cap = time.monotonic() + 30
+    try:
+        while time.monotonic() < hard_cap and not getattr(handler.server, "stop", False):
+            handler.wfile.write(b": keepalive\n\n")
+            handler.wfile.flush()
+            time.sleep(0.05)
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # client gave up — that is the fix working
+    return None
+
+
+class TestSseHangDoesNotBlock(_ServerMixin):
+    def test_probe_one_returns_despite_held_open_sse(self):
+        """Regression: r.read() on a kept-alive SSE stream never hit EOF or a
+        socket timeout, so probe_one hung forever and one bad server froze
+        monitoring for the whole fleet. With the bounded read, probe_one must
+        return well within a few timeout budgets."""
+        srv, url = self.serve(_sse_keepalive_hang_reply)
+        t0 = time.monotonic()
+        status, _detail, _lat, tools = P.probe_one(url, timeout=1.0)
+        elapsed = time.monotonic() - t0
+        srv.stop = True
+        # 3 sequential RPCs (initialize / initialized / tools/list), each
+        # bounded by ~2x the 1s timeout — anywhere near the old behavior
+        # (infinite) blows straight through this bound.
+        self.assertLess(elapsed, 10.0)
+        # The server DID respond 200 — it is reachable, just useless for
+        # tool counting.
+        self.assertEqual(status, "UP")
+        self.assertIsNone(tools)
+
+    def test_func_check_returns_despite_held_open_sse(self):
+        srv, url = self.serve(_sse_keepalive_hang_reply)
+        t0 = time.monotonic()
+        ok, kind, detail = P.func_check(url, "hangsrv", "some_tool", {})
+        elapsed = time.monotonic() - t0
+        srv.stop = True
+        self.assertLess(elapsed, 25.0)  # single RPC, 15s budget
+        self.assertFalse(ok)
+        self.assertEqual(kind, "ERROR")
+        self.assertEqual(detail, "no-data")
+
+    def test_read_bounded_stops_early_on_complete_message(self):
+        """The bounded read must not wait out its full budget once a complete
+        JSON-RPC message has arrived (normal servers stay fast)."""
+        srv, url = _healthy_server(tool_count=1, sse=True)
+        self._servers.append(srv)
+        t0 = time.monotonic()
+        status, _detail, _lat, tools = P.probe_one(url, timeout=5.0)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(status, "UP")
+        self.assertEqual(tools, 1)
+        self.assertLess(elapsed, 3.0)   # nowhere near 3 x 5s budgets
+
+
+# ---------------------------------------------------------------------------
 # func_check (canaries) — including the SSE-vs-plain-JSON regression
 # ---------------------------------------------------------------------------
 
