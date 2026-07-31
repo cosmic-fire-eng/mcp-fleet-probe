@@ -30,21 +30,28 @@ still be useless to your agents:
 Alerting is transition-only (N consecutive failures → one DOWN alert, one
 recovery alert) so a flapping server doesn't melt your phone.
 
-## Install
+## Quickstart
+
+Nothing to install — Python 3.10+ and a clone:
 
 ```bash
 git clone https://github.com/cosmic-fire-eng/mcp-fleet-probe
 cd mcp-fleet-probe
-# no dependencies — Python 3.10+
-```
-
-Run directly:
-
-```bash
-cp targets.example.json targets.json   # edit for your fleet
-cp .env.example .env                   # optional: Telegram creds etc.
+cp targets.example.json targets.json   # edit: name -> your MCP endpoint URLs
 python3 probe.py
 ```
+
+That's it. Within one poll you have live Prometheus metrics:
+
+```bash
+curl -s localhost:9814/metrics | grep mcp_probe_up
+# mcp_probe_up{server="weather"} 1
+# mcp_probe_up{server="tickets"} 0
+```
+
+Optional extras when you want them: `cp .env.example .env` for Telegram
+alert credentials, `canaries` in `targets.json` for credential checks,
+`staleness.py` for rotation drift (all below).
 
 Or as a container (recommended when your MCP servers live on a Docker
 network — the probe must be able to resolve their DNS names; set the network
@@ -54,7 +61,7 @@ name at the bottom of `docker-compose.yml`):
 docker compose up -d --build
 ```
 
-## Quickstart config
+## Configuration
 
 `targets.json` — the only file you must edit (start from
 `targets.example.json`; the probe refuses to start without it):
@@ -168,7 +175,12 @@ python3 staleness.py --manifest staleness-manifest.json --dry-run  # no alerts/s
 
 Exit code `1` if any binding is STALE (container env ≠ canonical value),
 `0` clean, `2` bad manifest — so a cron wrapper or systemd `OnFailure=` can
-surface drift. State is kept on disk and alerts fire only on transitions.
+surface drift. `MISSING_CANONICAL` / `MISSING_CONSUMER` (a binding that could
+not be verified: secret file unreadable, container gone, env var unset) alert
+on transition but exit `0` by default, because a stopped container or a
+not-yet-provisioned secret is often intentional; pass `--fail-on-missing` to
+make unverifiable bindings exit `1` too, e.g. in a strict audit timer.
+State is kept on disk and alerts fire only on transitions.
 A `source` of the form `external:<ref>` (a secret held in an external
 manager rather than a file) is recorded as SKIP and never fetched.
 
@@ -225,7 +237,10 @@ instead of silently passing.
 - Streamable HTTP only — **stdio MCP servers are not supported**; this is a
   fleet tool for long-running HTTP MCP services.
 - Probing is sequential; with many targets and a high timeout a poll round
-  can exceed the interval. Keep `PROBE_TIMEOUT_S` low.
+  can exceed the interval. Keep `PROBE_TIMEOUT_S` low. (Response reads are
+  hard-bounded — a server that holds an SSE stream open with keepalives
+  delays its own probe by at most ~2× the timeout and 1 MiB, never hangs
+  the loop.)
 - Telegram is currently the only push-alert channel.
 - The canary AUTH/ERROR distinction is keyword-based and heuristic.
 - `staleness.py` requires the Docker CLI and readable secret files on the
